@@ -1,9 +1,11 @@
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 
 # Import core components
-from .core import Request, dispatch_requests
+from .core import Request, Response, fetch_parallel, fetch_parallel_async
 
 __all__ = [
     "Request",
-    "dispatch_requests",
+    "Response",
+    "fetch_parallel",
+    "fetch_parallel_async",
 ]

@@ -8,7 +8,7 @@ from setuptools import setup
 
 _ = setup(
     name="p_requests",
-    version="0.0.1",
+    version="0.0.2",
     packages=["p_requests"],
     url="https://github.com/VBenevides/p_requests",
     license="MIT",

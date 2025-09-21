@@ -2,110 +2,197 @@
 Module for sends HTTP requests in parallel
 """
 
-import time
-from typing import Any
-from dataclasses import dataclass
-
+# ----------------------------------------------------
+# Imports
+# ----------------------------------------------------
 
 import asyncio
+import time
+from typing import Any
+from types import MappingProxyType
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import httpx
 
+from httpx._types import (
+    AsyncByteStream,
+    CookieTypes,
+    HeaderTypes,
+    QueryParamTypes,
+    RequestContent,
+    RequestData,
+    RequestFiles,
+    AuthTypes,
+    SyncByteStream,
+    TimeoutTypes,
+    RequestExtensions,
+)
 
-@dataclass
+# ----------------------------------------------------
+# Classes
+# ----------------------------------------------------
+
+
+@dataclass(frozen=True)
 class Request:
-    url: str
+    url: httpx.URL | str
     method: str = "GET"
-    content: Any = None
-    data: Any = None
-    files: Any = None
+    params: QueryParamTypes | None = None
+    headers: HeaderTypes | None = None
+    cookies: CookieTypes | None = None
+    content: RequestContent | None = None
+    data: RequestData | None = None
     json: Any = None
-    params: Any = None
-    headers: Any = None
-    cookies: Any = None
-    timeout: Any = None
-    auth: Any = None
-    follow_redirects: Any = None
-    extensions: Any = None
-    ok: bool | None = None
-    response: httpx.Response | None | httpx.RequestError = None
-    attempts: int = 0
-    time_elapsed: float = 0
-    extra: Any = None  # Used to store user-defined data, such as the context that accompanies the request to use later
+    stream: AsyncByteStream | SyncByteStream | None = None
+    files: RequestFiles | None = None
+    auth: AuthTypes | None = None
+    timeout: TimeoutTypes | None = None
+    extensions: RequestExtensions | None = None
+    follow_redirects: bool = True
+    metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self):
+        # Wrap in MappingProxyType unless already immutable
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
     @classmethod
     def from_dict(cls, d: dict[Any, Any]):
         return cls(**d)
 
-    def __getitem__(self, item):
-        return getattr(self, item)
+    def get_httpx_request_parameters(self) -> dict[str, Any]:
+        """Returns a dict of httpx.request parameters"""
+        parameters = [
+            "url",
+            "method",
+            "params",
+            "headers",
+            "cookies",
+            "content",
+            "data",
+            "json",
+            "stream",
+            "files",
+            "auth",
+            "timeout",
+            "extensions",
+            "follow_redirects",
+        ]
 
-    def __setitem__(self, key, value):
-        return setattr(self, key, value)
+        return {p: getattr(self, p) for p in parameters if getattr(self, p) is not None}
 
 
-async def async_request(client: httpx.AsyncClient, req: Request) -> None:
+@dataclass
+class Response:
+    request: Request
+    response: httpx.Response | None = None
+    error: Exception | None = None
+    time_elapsed: float = 0
+
+    @property
+    def ok(self) -> bool:
+        if self.response is None:
+            return False
+        if self.error is not None:
+            return False
+
+        return not self.response.is_error
+
+
+# ----------------------------------------------------
+# Internal Functions
+# ----------------------------------------------------
+
+
+async def _async_request(
+    client: httpx.AsyncClient, req: Request, raise_exception: bool
+) -> Response:
     """
-    Sends an asynchronous request. The type of request is determined by the value of `request_type` in `request_info` or
-    the value "method". If both are present and different from each other, request_info["dispatch_successful"] will be False.
+    Sends an asynchronous request
 
     Parameters
     ----------
     client : httpx.AsyncClient
         The HTTP client used to send the request.
-    request_info : dict
-        A dictionary containing the request information, including the request type.
+    request_info : Request
+        Request data
+    raise_exception : bool
+        If True raises exceptions, otherwise only stores them in Response.error
 
     Returns
     -------
     None
     """
 
-    req.ok = False
-    req.attempts += 1
+    response = Response(request=req)
 
     t1 = time.monotonic()
     try:
-        response = await client.request(
-            method=req.method,
-            url=req.url,
-            content=req.content,
-            data=req.data,
-            files=req.files,
-            json=req.json,
-            params=req.params,
-            headers=req.headers,
-            cookies=req.cookies,
-            auth=req.auth,
-            follow_redirects=req.follow_redirects,
-            timeout=req.timeout,
-            extensions=req.extensions,
-        )
-        req.ok = not response.is_error
-        req.response = response
-    except httpx.RequestError as exc:
-        req.response = exc
+        r = await client.request(**req.get_httpx_request_parameters())
+        response.response = r
+    except Exception as e:
+        response.error = e
     t2 = time.monotonic()
-    req.time_elapsed += t2 - t1
+    response.time_elapsed = t2 - t1
+
+    if not response.ok and raise_exception:
+        if response.response is not None:
+            status_code = response.response.status_code
+            error = response.response.content
+        else:
+            status_code = None
+            error = response.error
+
+        raise RuntimeError(
+            f"Request did not return success: Request ({req}) - Status Code ({status_code}) - Error ({error})"
+        )
+    return response
 
 
-def dispatch_requests(list_requests: list[Request], retries: int = 0, **kwargs) -> list[Request]:
+async def _dispatch_requests_async(
+    list_requests: list[Request], raise_exception: bool, max_concurrency: int, **kwargs
+) -> list[Response]:
     """
-    Receives a list of dictionaries containing the request information. These dictionaries
-    will store the request responses. The number of elements N in the list is used to open
-    N connections to the endpoints.
+    Internal coroutine to execute requests in parallel
+    """
+
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def _semaphored_request(client: httpx.AsyncClient, req: Request, raise_exception: bool):
+        async with semaphore:
+            return await _async_request(client, req, raise_exception)
+
+    list_responses = []
+    async with httpx.AsyncClient(**kwargs) as client:
+        tasks = [_semaphored_request(client, request, raise_exception) for request in list_requests]
+        list_responses.extend(await asyncio.gather(*tasks))
+
+    return list_responses
+
+
+# ----------------------------------------------------
+# External Functions
+# ----------------------------------------------------
+
+
+def fetch_parallel(
+    list_requests: list[Request], raise_exception: bool = True, max_concurrency: int = 50, **kwargs
+) -> list[Response]:
+    """
+    Receives a list Requests and opens `N` connections equal to the number of Requests on the list
 
     Parameters
     ----------
     list_requests : list of Request
-    retries: int
-        Number of attempts in case a request fails, each request can be executed up to (1+retries) times
+    raise_exception: bool
+        If True, raises an exception if any of the requests returns an error. If False, the error
+        will only be stored in Response.error and Response.ok will be False.
     **kwargs: Any
         List of parameters sent to httpx.AsyncClient
 
     Returns
     -------
-    list_requests: list of modified Requests
-        The list `list_requests` is also modified in place, so accessing the return value is not necessary
+    list_response: list of Responses
+        Each response contains a field with the original request
 
     Examples
     --------
@@ -113,24 +200,52 @@ def dispatch_requests(list_requests: list[Request], retries: int = 0, **kwargs) 
     >>> req1 = Request(method="GET", "url"="https://httpbin.org/anything")
     >>> req2 = Request.from_dict({"method": "POST", "url": "https://httpbin.org/post", "json": {"var1": 1}})
     >>> list_reqs = [req1, req2]
-    >>> list_reqs = dispatch_requests(list_reqs)
-    >>> for req in list_reqs:
-    >>>     print(f"{req}")
+    >>> list_resps = fetch_parallel(list_reqs)
+    >>> for resp in list_resps:
+    >>>     print(f"{resp}")
     """
 
-    async def create_tasks():
-        client = httpx.AsyncClient(**kwargs)
-        attempts = max(1, 1 + retries)
-        for _ in range(attempts):
-            tasks = []
-            for request in list_requests:
-                if not request.ok:
-                    tasks.append(asyncio.create_task(async_request(client=client, req=request)))
+    return asyncio.run(
+        _dispatch_requests_async(
+            list_requests,
+            raise_exception=raise_exception,
+            max_concurrency=max_concurrency,
+            **kwargs,
+        )
+    )
 
-            await asyncio.gather(*tasks)
 
-        await client.aclose()
+async def fetch_parallel_async(
+    list_requests: list[Request], raise_exception: bool = True, max_concurrency: int = 50, **kwargs
+) -> list[Response]:
+    """
+    Receives a list Requests and opens `N` connections equal to the number of Requests on the list
 
-    asyncio.run(create_tasks())
+    Parameters
+    ----------
+    list_requests : list of Request
+    raise_exception: bool
+        If True, raises an exception if any of the requests returns an error. If False, the error
+        will only be stored in Response.error and Response.ok will be False.
+    **kwargs: Any
+        List of parameters sent to httpx.AsyncClient
 
-    return list_requests
+    Returns
+    -------
+    list_response: list of Responses
+        Each response contains a field with the original request
+
+    Examples
+    --------
+
+    >>> req1 = Request(method="GET", "url"="https://httpbin.org/anything")
+    >>> req2 = Request.from_dict({"method": "POST", "url": "https://httpbin.org/post", "json": {"var1": 1}})
+    >>> list_reqs = [req1, req2]
+    >>> list_resps = await fetch_parallel_async(list_reqs)
+    >>> for resp in list_resps:
+    >>>     print(f"{resp}")
+    """
+
+    return await _dispatch_requests_async(
+        list_requests, raise_exception=raise_exception, max_concurrency=max_concurrency, **kwargs
+    )
